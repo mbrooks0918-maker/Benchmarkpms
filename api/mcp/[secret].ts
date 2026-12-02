@@ -83,6 +83,74 @@ async function audit(
     .insert({ action, table_name: table, row_id: rowId, before, after })
 }
 
+// ── Acting as the org owner ──────────────────────────────────────────────────
+// The app authors notes as the logged-in user and resolves alert recipients from
+// the caller's role. Claude Duet acts for this org's owner, so MCP-authored notes
+// are attributed to the owner, and alerts are sent as the owner (→ assigned PMs).
+let _ownerId: string | null | undefined
+async function ownerUserId(): Promise<string | null> {
+  if (_ownerId !== undefined) return _ownerId
+  const { data } = await db()
+    .from('org_members')
+    .select('user_id')
+    .eq('org_id', ORG_ID)
+    .eq('role', 'owner')
+    .limit(1)
+    .maybeSingle()
+  _ownerId = (data as { user_id: string } | null)?.user_id ?? null
+  return _ownerId
+}
+
+// Invoke the app's send-pm-alert edge function exactly as the "Alert PM" button
+// does — body { projectId, message }. verify_jwt is on and the function reads the
+// caller from their JWT, so we mint a short-lived owner session (never exposed to
+// the client) and call with it. Owner → the project's assigned PM(s).
+async function sendPmAlert(
+  projectId: string,
+  message: string,
+): Promise<{ sent: number; reason?: string }> {
+  const owner = await ownerUserId()
+  if (!owner) throw new Error('No owner found for this org to send as.')
+  // Isolated client so minting a session never disturbs the service-role db().
+  const authClient = createClient(SUPABASE_URL, SERVICE_ROLE, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  })
+  const { data: u, error: uErr } = await authClient.auth.admin.getUserById(owner)
+  if (uErr) throw new Error(uErr.message)
+  const email = u.user?.email
+  if (!email) throw new Error('Owner has no email to authenticate as.')
+  const { data: link, error: lErr } = await authClient.auth.admin.generateLink({
+    type: 'magiclink',
+    email,
+  })
+  if (lErr) throw new Error(lErr.message)
+  const tokenHash = link.properties?.hashed_token
+  if (!tokenHash) throw new Error('Could not generate an owner session.')
+  const { data: sess, error: vErr } = await authClient.auth.verifyOtp({
+    token_hash: tokenHash,
+    type: 'magiclink',
+  })
+  if (vErr) throw new Error(vErr.message)
+  const accessToken = sess.session?.access_token
+  if (!accessToken) throw new Error('Could not obtain an owner session token.')
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/send-pm-alert`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: SERVICE_ROLE,
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ projectId, message }),
+  })
+  const out = (await res.json().catch(() => ({}))) as {
+    sent?: number
+    reason?: string
+    error?: string
+  }
+  if (!res.ok) throw new Error(out.error ?? `send-pm-alert failed (HTTP ${res.status})`)
+  return { sent: out.sent ?? 0, reason: out.reason }
+}
+
 // ── Result + field helpers ───────────────────────────────────────────────────
 function ok(data: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] }
@@ -656,6 +724,84 @@ const handler = createMcpHandler(
         run(async () => {
           const before = await assertRowInOrg('draws', draw_id)
           return updateRow('draws', draw_id, defined(rest), before)
+        }),
+    )
+
+    // ── progress-update notes (job notes) ────────────────────────────────────
+    server.registerTool(
+      'create_progress_update',
+      {
+        description:
+          'Add a job note on a project — same insert the app’s note composer uses ' +
+          '(authored as the org owner). Optional phase_id / benchmark_id attach the ' +
+          'note to a phase or benchmark. Does NOT notify anyone; use ' +
+          'send_progress_update_to_pm to alert the PM.',
+        inputSchema: z.object({
+          project_id: z.string(),
+          note: z.string(),
+          phase_id: z.string().optional(),
+          benchmark_id: z.string().optional(),
+        }),
+      },
+      async ({ project_id, note, phase_id, benchmark_id }) =>
+        run(async () => {
+          await assertProject(project_id)
+          // Any attached phase/benchmark must belong to the same (in-org) project.
+          if (phase_id && (await projectIdOfPhase(phase_id)) !== project_id)
+            throw new NotFound(`Phase ${phase_id} not found`)
+          if (benchmark_id && (await projectIdOfBenchmark(benchmark_id)) !== project_id)
+            throw new NotFound(`Benchmark ${benchmark_id} not found`)
+          return insertRow('progress_updates', {
+            project_id,
+            note,
+            phase_id: phase_id ?? null,
+            benchmark_id: benchmark_id ?? null,
+            author_id: await ownerUserId(),
+          })
+        }),
+    )
+    server.registerTool(
+      'update_progress_update',
+      {
+        description: 'Edit the text of an existing job note by id (org-scoped).',
+        inputSchema: z.object({ progress_update_id: z.string(), note: z.string() }),
+      },
+      async ({ progress_update_id, note }) =>
+        run(async () => {
+          const before = await assertRowInOrg('progress_updates', progress_update_id)
+          return updateRow('progress_updates', progress_update_id, { note }, before)
+        }),
+    )
+    server.registerTool(
+      'send_progress_update_to_pm',
+      {
+        description:
+          'Notify the project’s assigned PM(s) about a job note — exactly what the ' +
+          'app’s “Alert PM” button does (web push via the send-pm-alert function, ' +
+          'sent as the owner). Sends the note’s text unless `message` overrides it. ' +
+          'Only fires when this tool is called; never automatically. Returns how ' +
+          'many devices were notified (sent) and, if none, the reason.',
+        inputSchema: z.object({
+          progress_update_id: z.string(),
+          message: z.string().optional(),
+        }),
+      },
+      async ({ progress_update_id, message }) =>
+        run(async () => {
+          const noteRow = await assertRowInOrg('progress_updates', progress_update_id)
+          const projectId = (noteRow as { project_id: string }).project_id
+          const text = (message ?? (noteRow as { note: string | null }).note ?? '').trim()
+          if (!text) throw new Error('This note has no text to send; provide a message.')
+          const result = await sendPmAlert(projectId, text)
+          // Record the alert in the audit trail. before=null marks it as a
+          // send event (a notification was fired) rather than a field edit.
+          await audit('update', 'progress_updates', progress_update_id, null, {
+            event: 'send_to_pm',
+            project_id: projectId,
+            message: text,
+            ...result,
+          })
+          return result
         }),
     )
   },
