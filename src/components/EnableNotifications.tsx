@@ -4,6 +4,7 @@ import {
   disablePush,
   enablePush,
   getPushStatus,
+  resyncPush,
   type PushStatus,
 } from '../lib/push'
 
@@ -20,7 +21,15 @@ export default function EnableNotifications() {
 
   useEffect(() => {
     let active = true
-    getPushStatus().then((s) => {
+    if (!userId) {
+      setStatus(null)
+      return
+    }
+    // On every authed launch, silently refresh this device's subscription and
+    // push the live endpoint back to the DB. iOS rotates/drops subscriptions
+    // behind the app's back; without this the stored endpoint goes stale and
+    // alerts stop arriving. Never prompts — no-op unless already granted.
+    resyncPush(userId).then((s) => {
       if (active) setStatus(s)
     })
     return () => {

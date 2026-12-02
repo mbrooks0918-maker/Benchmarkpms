@@ -89,6 +89,52 @@ export async function enablePush(userId: string): Promise<PushStatus> {
   return 'on'
 }
 
+/**
+ * Refresh this device's push subscription and save it, WITHOUT ever prompting
+ * the user. iOS silently rotates (and sometimes drops) push subscriptions, so
+ * the endpoint stored in the DB can go stale — then alerts are sent to a dead
+ * endpoint and never arrive. Calling this on every authed launch re-creates
+ * the browser subscription if needed and upserts the current, live endpoint so
+ * delivery keeps working. No-op (just reports status) unless the user has
+ * already granted permission, so it never pops a permission dialog on its own.
+ */
+export async function resyncPush(userId: string): Promise<PushStatus> {
+  if (!isPushSupported()) return 'unsupported'
+  if (Notification.permission !== 'granted') return getPushStatus()
+
+  try {
+    const reg = await registerSW()
+    await navigator.serviceWorker.ready
+
+    let sub = await reg.pushManager.getSubscription()
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY) as BufferSource,
+      })
+    }
+
+    const json = sub.toJSON()
+    const keys = json.keys ?? {}
+    const { error } = await supabase.from('push_subscriptions').upsert(
+      {
+        user_id: userId,
+        endpoint: sub.endpoint,
+        p256dh: keys.p256dh ?? '',
+        auth: keys.auth ?? '',
+        user_agent: navigator.userAgent,
+      },
+      { onConflict: 'endpoint' },
+    )
+    if (error) throw error
+
+    return 'on'
+  } catch {
+    // Best-effort — fall back to just reporting whatever the real state is.
+    return getPushStatus()
+  }
+}
+
 /** Unsubscribe this device and remove its saved subscription. */
 export async function disablePush(): Promise<PushStatus> {
   if (!isPushSupported()) return 'unsupported'
