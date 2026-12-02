@@ -504,8 +504,12 @@ const handler = createMcpHandler(
     server.registerTool(
       'create_project',
       {
-        description: 'Create a project in this org.',
-        inputSchema: z.object({ ...projectFields, name: z.string() }),
+        description: 'Create a project in this org. `type` is required (new_build, renovation, or roofing).',
+        inputSchema: z.object({
+          ...projectFields,
+          name: z.string(),
+          type: z.enum(['new_build', 'renovation', 'roofing']),
+        }),
       },
       async (args) =>
         run(() => insertRow('projects', withNoteStamp({ ...defined(args), org_id: ORG_ID }))),
@@ -527,8 +531,8 @@ const handler = createMcpHandler(
     server.registerTool(
       'create_phase',
       {
-        description: 'Create a phase under a project (org-scoped).',
-        inputSchema: z.object({ ...phaseFields, project_id: z.string(), name: z.string() }),
+        description: 'Create a phase under a project (org-scoped). `sequence_order` is required.',
+        inputSchema: z.object({ ...phaseFields, project_id: z.string(), name: z.string(), sequence_order: z.number() }),
       },
       async ({ project_id, ...rest }) =>
         run(async () => {
@@ -553,8 +557,8 @@ const handler = createMcpHandler(
     server.registerTool(
       'create_benchmark',
       {
-        description: 'Create a benchmark (task) under a phase (org-scoped).',
-        inputSchema: z.object({ ...benchmarkFields, phase_id: z.string(), name: z.string() }),
+        description: 'Create a benchmark (task) under a phase (org-scoped). `sequence_order` is required.',
+        inputSchema: z.object({ ...benchmarkFields, phase_id: z.string(), name: z.string(), sequence_order: z.number() }),
       },
       async ({ phase_id, ...rest }) =>
         run(async () => {
@@ -633,8 +637,8 @@ const handler = createMcpHandler(
     server.registerTool(
       'create_draw',
       {
-        description: 'Create a draw under a project (org-scoped).',
-        inputSchema: z.object({ project_id: z.string(), ...drawFields }),
+        description: 'Create a draw under a project (org-scoped). `label` and `sequence_order` are required.',
+        inputSchema: z.object({ project_id: z.string(), ...drawFields, label: z.string(), sequence_order: z.number() }),
       },
       async ({ project_id, ...rest }) =>
         run(async () => {
