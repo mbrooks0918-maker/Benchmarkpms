@@ -8,6 +8,8 @@ interface Props {
   phaseId: string
   benchmarkId: string
   authorId: string | null
+  /** Note id to visually highlight (when deep-linked from an alert). */
+  highlightNoteId?: string | null
 }
 
 interface NoteWithAuthor extends ProgressUpdate {
@@ -19,6 +21,7 @@ export default function BenchmarkNotes({
   phaseId,
   benchmarkId,
   authorId,
+  highlightNoteId,
 }: Props) {
   const [notes, setNotes] = useState<NoteWithAuthor[]>([])
   const [adding, setAdding] = useState(false)
@@ -115,7 +118,12 @@ export default function BenchmarkNotes({
           {notes.map((n) => (
             <li
               key={n.id}
-              className="flex items-start gap-2 rounded-lg bg-field/60 px-2.5 py-1.5"
+              id={`note-inline-${n.id}`}
+              className={`flex items-start gap-2 rounded-lg px-2.5 py-1.5 scroll-mt-16 transition ${
+                highlightNoteId === n.id
+                  ? 'bg-amber/10 ring-1 ring-amber'
+                  : 'bg-field/60'
+              }`}
             >
               <div className="min-w-0 flex-1">
                 <p className="whitespace-pre-wrap break-words text-sm text-charcoal">

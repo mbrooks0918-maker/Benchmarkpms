@@ -58,17 +58,28 @@ Deno.serve(async (req) => {
   if (userErr || !userData?.user) return json({ error: 'Not authenticated' }, 401)
   const callerId = userData.user.id
 
-  let payloadIn: { projectId?: string; message?: string }
+  let payloadIn: { projectId?: string; progressUpdateId?: string }
   try {
     payloadIn = await req.json()
   } catch {
     return json({ error: 'Invalid JSON body' }, 400)
   }
-  const projectId = payloadIn.projectId
-  const message = (payloadIn.message ?? '').trim()
-  if (!projectId || !message) {
-    return json({ error: 'Missing projectId or message' }, 400)
+  const progressUpdateId = payloadIn.progressUpdateId
+  if (!progressUpdateId) {
+    return json({ error: 'Missing progressUpdateId' }, 400)
   }
+
+  // The note IS the alert: the push body and the inbox row always come from the
+  // saved note, so a notification can never contain text that isn't a real note.
+  const { data: note } = await admin
+    .from('progress_updates')
+    .select('id, project_id, phase_id, benchmark_id, note')
+    .eq('id', progressUpdateId)
+    .single()
+  if (!note) return json({ error: 'Note not found' }, 404)
+  const projectId = note.project_id as string
+  const message = (note.note ?? '').trim()
+  if (!message) return json({ error: 'Note has no text to send' }, 400)
 
   // Project name (for the title) and org (to resolve owners).
   const { data: proj } = await admin
@@ -78,6 +89,45 @@ Deno.serve(async (req) => {
     .single()
   const projectName = proj?.name ?? 'Project update'
   const orgId = proj?.org_id ?? null
+
+  // Resolve phase / task names into a human label ("Framing › Rough-in",
+  // "Framing", or "General") for the inbox row, and the sender's name.
+  let phaseName: string | null = null
+  let benchName: string | null = null
+  if (note.phase_id) {
+    const { data: ph } = await admin
+      .from('phases')
+      .select('name')
+      .eq('id', note.phase_id)
+      .single()
+    phaseName = (ph?.name as string | null) ?? null
+  }
+  if (note.benchmark_id) {
+    const { data: bm } = await admin
+      .from('benchmarks')
+      .select('name, phase_id')
+      .eq('id', note.benchmark_id)
+      .single()
+    benchName = (bm?.name as string | null) ?? null
+    if (!phaseName && bm?.phase_id) {
+      const { data: ph2 } = await admin
+        .from('phases')
+        .select('name')
+        .eq('id', bm.phase_id)
+        .single()
+      phaseName = (ph2?.name as string | null) ?? null
+    }
+  }
+  const locationLabel = benchName
+    ? `${phaseName ?? 'Phase'} › ${benchName}`
+    : phaseName ?? 'General'
+
+  const { data: senderProfile } = await admin
+    .from('profiles')
+    .select('full_name')
+    .eq('id', callerId)
+    .single()
+  const senderName = (senderProfile?.full_name as string | null) ?? null
 
   // Who is the caller in this org? Owners alert the assigned PMs; everyone
   // else (PMs) alerts the org's owners.
@@ -117,31 +167,41 @@ Deno.serve(async (req) => {
     })
   }
 
+  // Always record an inbox row per recipient — so the alert is findable in the
+  // app's bell even if the recipient hasn't enabled push on a device yet.
+  const inboxRows = targetIds.map((rid) => ({
+    recipient_id: rid,
+    sender_id: callerId,
+    sender_name: senderName,
+    project_id: projectId,
+    project_name: projectName,
+    phase_id: note.phase_id,
+    benchmark_id: note.benchmark_id,
+    location_label: locationLabel,
+    progress_update_id: note.id,
+    message,
+  }))
+  await admin.from('pm_alerts').insert(inboxRows)
+
   const { data: subs } = await admin
     .from('push_subscriptions')
     .select('endpoint, p256dh, auth')
     .in('user_id', targetIds)
-  if (!subs || subs.length === 0) {
-    return json({
-      sent: 0,
-      reason: callerIsOwner
-        ? 'The PM hasn’t enabled alerts on their phone yet.'
-        : 'The owner hasn’t enabled alerts on their phone yet.',
-    })
-  }
 
+  // Deep-link straight to the note; the SPA reads ?note=<id> to expand/scroll.
+  // Per-note tag so distinct notes don't collapse into one notification.
   const body = message.length > 160 ? message.slice(0, 157) + '…' : message
   const notification = JSON.stringify({
     title: projectName,
     body,
-    url: `/project/${projectId}`,
-    tag: `project-${projectId}`,
+    url: `/project/${projectId}?note=${note.id}`,
+    tag: `note-${note.id}`,
   })
 
   let sent = 0
   const expired: string[] = []
   await Promise.all(
-    subs.map(async (s) => {
+    (subs ?? []).map(async (s) => {
       try {
         await webpush.sendNotification(
           { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
@@ -160,5 +220,14 @@ Deno.serve(async (req) => {
     await admin.from('push_subscriptions').delete().in('endpoint', expired)
   }
 
+  // The alert is saved to the inbox regardless; `sent` counts push devices.
+  if (sent === 0) {
+    return json({
+      sent: 0,
+      reason: callerIsOwner
+        ? 'Saved to the PM’s inbox — they haven’t enabled phone alerts yet.'
+        : 'Saved to the owner’s inbox — they haven’t enabled phone alerts yet.',
+    })
+  }
   return json({ sent })
 })

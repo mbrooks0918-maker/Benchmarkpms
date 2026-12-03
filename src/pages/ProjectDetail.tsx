@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import BenchmarkPhotos from '../components/BenchmarkPhotos'
@@ -28,9 +28,19 @@ import type {
   Benchmark,
   Draw,
   Phase,
+  ProgressUpdate,
   Project,
   ProjectDrawCheck,
 } from '../lib/types'
+
+/** A job note enriched for the Notes feed + deep-linking. */
+interface JobNote extends ProgressUpdate {
+  authorName: string | null
+  /** "Framing › Rough-in", "Framing", or "General". */
+  locationLabel: string
+  /** Effective phase to expand (resolved via the benchmark when needed). */
+  effPhaseId: string | null
+}
 
 const usd = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -102,19 +112,36 @@ function CollapsibleSection({
   title,
   summary,
   defaultOpen = false,
+  open: controlledOpen,
+  onOpenChange,
+  anchorId,
   children,
 }: {
   title: string
   summary?: ReactNode
   defaultOpen?: boolean
+  /** When provided, the section is controlled by the parent. */
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  /** DOM id on the section, so it can be scrolled into view. */
+  anchorId?: string
   children: ReactNode
 }) {
-  const [open, setOpen] = useState(defaultOpen)
+  const [uncontrolled, setUncontrolled] = useState(defaultOpen)
+  const open = controlledOpen ?? uncontrolled
+  const toggle = () => {
+    const next = !open
+    if (onOpenChange) onOpenChange(next)
+    else setUncontrolled(next)
+  }
   return (
-    <section className="overflow-hidden rounded-2xl border border-surfaceBorder bg-surface shadow-sm">
+    <section
+      id={anchorId}
+      className="scroll-mt-16 overflow-hidden rounded-2xl border border-surfaceBorder bg-surface shadow-sm"
+    >
       <button
         type="button"
-        onClick={() => setOpen((o) => !o)}
+        onClick={toggle}
         aria-expanded={open}
         className="flex min-h-[44px] w-full items-center justify-between gap-3 px-5 py-4 text-left"
       >
@@ -169,6 +196,15 @@ export default function ProjectDetail() {
   const [statusBusy, setStatusBusy] = useState(false)
   const [docsReloadKey, setDocsReloadKey] = useState(0)
 
+  // Job-wide notes feed + deep-linking to a specific note.
+  const [notes, setNotes] = useState<JobNote[]>([])
+  const [notesOpen, setNotesOpen] = useState(false)
+  const [highlightNoteId, setHighlightNoteId] = useState<string | null>(null)
+  const notesRef = useRef<JobNote[]>([])
+  const highlightTimer = useRef<number | undefined>(undefined)
+  const [searchParams] = useSearchParams()
+  const noteParam = searchParams.get('note')
+
   const loadAll = useCallback(async () => {
     if (!id) return
     setError(null)
@@ -213,13 +249,13 @@ export default function ProjectDetail() {
 
     // Load all benchmarks for these phases in one query, then group.
     const phaseIds = loadedPhases.map((p) => p.id)
+    const grouped: Record<string, Benchmark[]> = {}
     if (phaseIds.length > 0) {
       const { data: benches } = await supabase
         .from('benchmarks')
         .select('*')
         .in('phase_id', phaseIds)
         .order('sequence_order', { ascending: true })
-      const grouped: Record<string, Benchmark[]> = {}
       for (const b of (benches ?? []) as Benchmark[]) {
         ;(grouped[b.phase_id] ||= []).push(b)
       }
@@ -228,12 +264,117 @@ export default function ProjectDetail() {
       setBenchmarksByPhase({})
     }
 
+    // Load the job's whole notes feed (all notes, incl. those with no
+    // phase/task), newest first, with author names + a "Phase › Task" label.
+    const { data: noteRows } = await supabase
+      .from('progress_updates')
+      .select('*')
+      .eq('project_id', id)
+      .order('created_at', { ascending: false })
+    const rawNotes = (noteRows ?? []) as ProgressUpdate[]
+
+    const nameById = new Map<string, string | null>()
+    const noteAuthorIds = [
+      ...new Set(rawNotes.map((r) => r.author_id).filter(Boolean)),
+    ] as string[]
+    if (noteAuthorIds.length > 0) {
+      const { data: profs } = await supabase
+        .from('profiles')
+        .select('id, full_name')
+        .in('id', noteAuthorIds)
+      for (const p of profs ?? []) {
+        nameById.set(p.id as string, (p.full_name as string | null) ?? null)
+      }
+    }
+
+    const phaseNameById = new Map(loadedPhases.map((p) => [p.id, p.name]))
+    const benchInfoById = new Map<string, { name: string; phaseId: string }>()
+    for (const [pid, bs] of Object.entries(grouped)) {
+      for (const b of bs) benchInfoById.set(b.id, { name: b.name, phaseId: pid })
+    }
+
+    setNotes(
+      rawNotes.map((r) => {
+        let locationLabel = 'General'
+        let effPhaseId = r.phase_id
+        if (r.benchmark_id && benchInfoById.has(r.benchmark_id)) {
+          const bi = benchInfoById.get(r.benchmark_id)!
+          effPhaseId = bi.phaseId
+          locationLabel = `${phaseNameById.get(bi.phaseId) ?? 'Phase'} › ${bi.name}`
+        } else if (r.phase_id && phaseNameById.has(r.phase_id)) {
+          locationLabel = phaseNameById.get(r.phase_id)!
+        }
+        return {
+          ...r,
+          authorName: r.author_id ? nameById.get(r.author_id) ?? null : null,
+          locationLabel,
+          effPhaseId,
+        }
+      }),
+    )
+
     setLoading(false)
   }, [id])
 
   useEffect(() => {
     loadAll()
   }, [loadAll])
+
+  // Keep a ref of the latest notes so focusNote can stay stable.
+  useEffect(() => {
+    notesRef.current = notes
+  }, [notes])
+
+  useEffect(() => {
+    return () => window.clearTimeout(highlightTimer.current)
+  }, [])
+
+  // Expand + scroll + highlight a note. Task notes open their phase and scroll
+  // to the task inline; notes with no task open the Notes feed and scroll there.
+  const focusNote = useCallback((noteId: string) => {
+    const target = notesRef.current.find((n) => n.id === noteId)
+    if (!target) return
+    setHighlightNoteId(noteId)
+    if (target.benchmark_id && target.effPhaseId) {
+      const pid = target.effPhaseId
+      setExpanded((prev) => {
+        const next = new Set(prev)
+        next.add(pid)
+        return next
+      })
+      window.setTimeout(() => {
+        document
+          .getElementById(`task-${target.benchmark_id}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }, 300)
+    } else {
+      setNotesOpen(true)
+      window.setTimeout(() => {
+        document
+          .getElementById(`note-feed-${noteId}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }, 300)
+    }
+    window.clearTimeout(highlightTimer.current)
+    highlightTimer.current = window.setTimeout(
+      () => setHighlightNoteId(null),
+      4500,
+    )
+  }, [])
+
+  // External deep-link from a push tap or an inbox row: /project/:id?note=<id>.
+  // Runs once per note id, after the notes have loaded.
+  const handledNoteRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!noteParam) {
+      handledNoteRef.current = null
+      return
+    }
+    if (notes.length === 0) return
+    if (handledNoteRef.current === noteParam) return
+    handledNoteRef.current = noteParam
+    focusNote(noteParam)
+  }, [noteParam, notes, focusNote])
 
   // Re-read draws + reconciliation after any draw edit/add/remove/invoice.
   const reloadDraws = useCallback(async () => {
@@ -847,6 +988,7 @@ export default function ProjectDetail() {
             projectId={project.id}
             label={isOwner ? 'Alert PM' : 'Alert owner'}
             defaultMessage={isOwner ? project.status_note ?? '' : ''}
+            onSent={loadAll}
           />
         </div>
       </header>
@@ -1071,8 +1213,10 @@ export default function ProjectDetail() {
                       </button>
                       <AlertPmButton
                         projectId={project.id}
+                        phaseId={phase.id}
                         defaultMessage={`${phase.name}: `}
                         size="sm"
+                        onSent={loadAll}
                       />
                     </div>
                   )}
@@ -1117,7 +1261,8 @@ export default function ProjectDetail() {
                         return (
                           <li
                             key={b.id}
-                            className={`flex items-start gap-3 px-4 py-3 ${
+                            id={`task-${b.id}`}
+                            className={`flex items-start gap-3 px-4 py-3 scroll-mt-16 ${
                               isNA ? 'opacity-60' : ''
                             }`}
                           >
@@ -1221,6 +1366,7 @@ export default function ProjectDetail() {
                                 phaseId={b.phase_id}
                                 benchmarkId={b.id}
                                 authorId={session?.user?.id ?? null}
+                                highlightNoteId={highlightNoteId}
                               />
 
                               {/* Owner item controls */}
@@ -1371,6 +1517,50 @@ export default function ProjectDetail() {
               )
             })}
           </div>
+        )}
+      </CollapsibleSection>
+
+      {/* Notes — every note on this job, newest first, incl. General ones. */}
+      <CollapsibleSection
+        title="Notes"
+        anchorId="job-notes"
+        open={notesOpen}
+        onOpenChange={setNotesOpen}
+        summary={notes.length > 0 ? `${notes.length}` : undefined}
+      >
+        {notes.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-surfaceBorder bg-surface/40 p-6 text-center text-sm text-muted">
+            No notes on this job yet.
+          </div>
+        ) : (
+          <ul className="space-y-2">
+            {notes.map((n) => (
+              <li key={n.id}>
+                <button
+                  type="button"
+                  id={`note-feed-${n.id}`}
+                  onClick={() => focusNote(n.id)}
+                  className={`block w-full scroll-mt-16 rounded-lg border px-3 py-2 text-left transition ${
+                    highlightNoteId === n.id
+                      ? 'border-amber bg-amber/10 ring-1 ring-amber'
+                      : 'border-surfaceBorder bg-field/40 hover:bg-white/5'
+                  }`}
+                >
+                  <p className="whitespace-pre-wrap break-words text-sm text-charcoal">
+                    {n.note}
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted">
+                    <span className="font-medium text-amber-700">
+                      {n.locationLabel}
+                    </span>
+                    {' · '}
+                    {n.authorName ? `${n.authorName} · ` : ''}
+                    {formatDate(n.created_at)}
+                  </p>
+                </button>
+              </li>
+            ))}
+          </ul>
         )}
       </CollapsibleSection>
 

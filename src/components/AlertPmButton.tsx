@@ -1,14 +1,21 @@
 import { useState } from 'react'
 import { supabase } from '../lib/supabase'
+import { useAuth } from '../context/AuthContext'
 
 interface Props {
   projectId: string
+  /** When set, the alert's note is filed under this phase. */
+  phaseId?: string | null
+  /** When set, the alert's note is filed under this task. */
+  benchmarkId?: string | null
   /** Pre-filled text the sender can edit before sending. */
   defaultMessage?: string
   /** 'sm' for the compact per-phase button, 'md' for the project header. */
   size?: 'sm' | 'md'
   /** Button + composer label; recipients are resolved server-side by role. */
   label?: string
+  /** Called after the note is saved, so the caller can refresh its notes. */
+  onSent?: () => void
 }
 
 type Result = { kind: 'ok'; text: string } | { kind: 'err'; text: string }
@@ -20,10 +27,14 @@ type Result = { kind: 'ok'; text: string } | { kind: 'err'; text: string }
  */
 export default function AlertPmButton({
   projectId,
+  phaseId = null,
+  benchmarkId = null,
   defaultMessage = '',
   size = 'md',
   label = 'Alert PM',
+  onSent,
 }: Props) {
+  const { session } = useAuth()
   const [open, setOpen] = useState(false)
   const [text, setText] = useState(defaultMessage)
   const [sending, setSending] = useState(false)
@@ -43,8 +54,26 @@ export default function AlertPmButton({
     setSending(true)
     setResult(null)
     try {
+      // Save the message as a real job note first, so the alert points at a
+      // findable note (and shows up in the job's Notes list). Then alert about
+      // that note; the edge function builds the push text + deep link from it.
+      const { data: noteRow, error: noteErr } = await supabase
+        .from('progress_updates')
+        .insert({
+          project_id: projectId,
+          phase_id: phaseId,
+          benchmark_id: benchmarkId,
+          author_id: session?.user?.id ?? null,
+          note: message,
+        })
+        .select('id')
+        .single()
+      if (noteErr) throw noteErr
+      // The note now exists and is findable regardless of push success.
+      onSent?.()
+
       const { data, error } = await supabase.functions.invoke('send-pm-alert', {
-        body: { projectId, message },
+        body: { projectId, progressUpdateId: noteRow.id },
       })
       if (error) throw error
       const sent = (data as { sent?: number; reason?: string })?.sent ?? 0
@@ -52,10 +81,13 @@ export default function AlertPmButton({
         setResult({ kind: 'ok', text: 'Alert sent.' })
         setOpen(false)
       } else {
+        // The note was still saved (and filed to the inbox when there's a
+        // recipient) — this isn't a failure, just no phone was pinged.
         const reason =
           (data as { reason?: string })?.reason ??
-          'No PM is set up to receive alerts yet.'
-        setResult({ kind: 'err', text: reason })
+          'Saved — no one is set up to receive phone alerts yet.'
+        setResult({ kind: 'ok', text: reason })
+        setOpen(false)
       }
     } catch (e) {
       setResult({

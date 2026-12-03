@@ -102,12 +102,13 @@ async function ownerUserId(): Promise<string | null> {
 }
 
 // Invoke the app's send-pm-alert edge function exactly as the "Alert PM" button
-// does — body { projectId, message }. verify_jwt is on and the function reads the
+// does — body { projectId, progressUpdateId }. The function derives the push
+// text from the saved note itself. verify_jwt is on and the function reads the
 // caller from their JWT, so we mint a short-lived owner session (never exposed to
 // the client) and call with it. Owner → the project's assigned PM(s).
 async function sendPmAlert(
   projectId: string,
-  message: string,
+  progressUpdateId: string,
 ): Promise<{ sent: number; reason?: string }> {
   const owner = await ownerUserId()
   if (!owner) throw new Error('No owner found for this org to send as.')
@@ -140,7 +141,7 @@ async function sendPmAlert(
       apikey: SERVICE_ROLE,
       Authorization: `Bearer ${accessToken}`,
     },
-    body: JSON.stringify({ projectId, message }),
+    body: JSON.stringify({ projectId, progressUpdateId }),
   })
   const out = (await res.json().catch(() => ({}))) as {
     sent?: number
@@ -778,21 +779,22 @@ const handler = createMcpHandler(
         description:
           'Notify the project’s assigned PM(s) about a job note — exactly what the ' +
           'app’s “Alert PM” button does (web push via the send-pm-alert function, ' +
-          'sent as the owner). Sends the note’s text unless `message` overrides it. ' +
-          'Only fires when this tool is called; never automatically. Returns how ' +
-          'many devices were notified (sent) and, if none, the reason.',
+          'sent as the owner). The alert always carries the saved note’s own text ' +
+          'and a deep link to it; there is no free-text override. Also lands in the ' +
+          'PM’s in-app alerts inbox. Only fires when this tool is called; never ' +
+          'automatically. Returns how many devices were notified (sent) and, if ' +
+          'none, the reason.',
         inputSchema: z.object({
           progress_update_id: z.string(),
-          message: z.string().optional(),
         }),
       },
-      async ({ progress_update_id, message }) =>
+      async ({ progress_update_id }) =>
         run(async () => {
           const noteRow = await assertRowInOrg('progress_updates', progress_update_id)
           const projectId = (noteRow as { project_id: string }).project_id
-          const text = (message ?? (noteRow as { note: string | null }).note ?? '').trim()
-          if (!text) throw new Error('This note has no text to send; provide a message.')
-          const result = await sendPmAlert(projectId, text)
+          const text = ((noteRow as { note: string | null }).note ?? '').trim()
+          if (!text) throw new Error('This note has no text to send.')
+          const result = await sendPmAlert(projectId, progress_update_id)
           // Record the alert in the audit trail. before=null marks it as a
           // send event (a notification was fired) rather than a field edit.
           await audit('update', 'progress_updates', progress_update_id, null, {
